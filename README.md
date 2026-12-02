@@ -169,10 +169,13 @@ analysis](docs/PERFORMANCE-ANALYSIS.md).
 - Weight converter and hardware component/acceptance tests
 - AIE2 C++ kernels and IRON graph definitions
 
-Conversation history is retained by the client. When it no longer fits the
-8192-token hardware context, the host keeps the newest message whole for as long
-as possible: it drops whole older turns first, then shortens the system prompt
-from its end (dropping it if not even its first word fits), and only then
+Conversation history is retained by the client. The prompt and the reply share
+the hardware context, so the prompt is only shortened when it cannot fit on its
+own; the reply then gets whatever positions remain, and asking for more output
+tokens never costs the conversation its history. When the prompt itself no
+longer fits the 8192-token context, the host keeps the newest message whole for
+as long as possible: it drops whole older turns first, then shortens the system
+prompt from its end (dropping it if not even its first word fits), and only then
 removes the oldest characters of the newest message. The chat template's
 control tokens are always kept intact. Message text is encoded as plain text, so a
 literal `<|im_end|>` in a message cannot close the turn or forge another role.
@@ -389,7 +392,8 @@ success `[DONE]` marker. Clients should treat a disconnected stream without
 `[DONE]` as incomplete; final usage is not guaranteed for interrupted requests.
 
 `max_tokens` or its modern alias `max_completion_tokens` must be a positive
-JSON integer (then capped to the hardware context); supplying both is rejected.
+JSON integer (then capped to the positions the prompt leaves in the hardware
+context); supplying both is rejected.
 `n` can be an integer between `1` and `8` (default `1`) to generate multiple
 indexed candidate choices, and `stream` must be a JSON boolean.
 `echo` is accepted for `/v1/completions` (JSON boolean) to prepend the prompt

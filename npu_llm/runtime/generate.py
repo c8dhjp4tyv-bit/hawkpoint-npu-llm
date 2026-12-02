@@ -1039,6 +1039,25 @@ class NPUDecoder:
         entry["top_logprobs"] = top
         return entry
 
+    def _prompt_and_reply_budget(self, encode, max_new_tokens):
+        """Encode the prompt and cap the reply to the room it leaves.
+
+        ``max_new_tokens`` bounds the reply but does not reserve space in the
+        cache: the prompt and the reply share the same ``context_length``
+        positions. The prompt is therefore shortened only when it cannot fit
+        on its own, and the reply gets whatever positions remain.
+        """
+        prompt_ids, truncation = encode(self.context_length)
+        budget = min(max_new_tokens, self.context_length - len(prompt_ids))
+        if budget < 1:
+            # A prompt that fills the window still needs one position for the
+            # first generated token.
+            prompt_ids, truncation = encode(self.context_length - 1)
+            budget = self.context_length - len(prompt_ids)
+            if budget < 1:
+                raise ValueError("the context window leaves no room to generate")
+        return prompt_ids, truncation, budget
+
     def generate_messages(
         self,
         messages,
@@ -1053,7 +1072,9 @@ class NPUDecoder:
         The attention cache holds ``context_length`` positions. When a
         conversation grows beyond that window, it is shortened at turn
         boundaries so the newest message stays whole for as long as possible
-        (see :meth:`SmolLMTokenizer.encode_chat_window`).
+        (see :meth:`SmolLMTokenizer.encode_chat_window`). The reply itself is
+        capped at the positions the prompt leaves free, so asking for more
+        tokens shortens the reply instead of the conversation.
 
         ``sampling`` accepts a :class:`~runtime.sampling.SamplingParams` (or a
         transport dict) and defaults to greedy decoding. ``stop`` is a string
@@ -1062,10 +1083,8 @@ class NPUDecoder:
         report per token; when enabled, every yielded chunk is a
         ``(text, stats, logprob_entries)`` triple instead of ``(text, stats)``.
         """
-        if not 0 < max_new_tokens < self.context_length:
-            raise ValueError(
-                f"max_new_tokens must be between 1 and {self.context_length - 1}"
-            )
+        if max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be at least 1")
         if sampling is None:
             params = GREEDY
         elif isinstance(sampling, SamplingParams):
@@ -1077,8 +1096,9 @@ class NPUDecoder:
         sampler = Sampler(params, vocab_size=self.model.metadata["vocab_size"])
         if getattr(self, "_profile_enabled", False):
             self._phase_totals = {}
-        prompt_ids, truncation = self.tokenizer.encode_chat_window(
-            messages, self.context_length - max_new_tokens
+        prompt_ids, truncation, max_new_tokens = self._prompt_and_reply_budget(
+            lambda budget: self.tokenizer.encode_chat_window(messages, budget),
+            max_new_tokens,
         )
         yield from self._generate_tokens_core(
             prompt_ids,
@@ -1250,11 +1270,13 @@ class NPUDecoder:
         stop=None,
         logprobs=None,
     ):
-        """Generate a response for a raw prompt without ChatML turn scaffolding."""
-        if not 0 < max_new_tokens < self.context_length:
-            raise ValueError(
-                f"max_new_tokens must be between 1 and {self.context_length - 1}"
-            )
+        """Generate a response for a raw prompt without ChatML turn scaffolding.
+
+        Like :meth:`generate_messages`, the reply is limited to the positions
+        the prompt leaves in the context window.
+        """
+        if max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be at least 1")
         if sampling is None:
             params = GREEDY
         elif isinstance(sampling, SamplingParams):
@@ -1266,8 +1288,9 @@ class NPUDecoder:
         sampler = Sampler(params, vocab_size=self.model.metadata["vocab_size"])
         if getattr(self, "_profile_enabled", False):
             self._phase_totals = {}
-        prompt_ids, truncated = self.tokenizer.encode_prompt_window(
-            prompt, self.context_length - max_new_tokens
+        prompt_ids, truncated, max_new_tokens = self._prompt_and_reply_budget(
+            lambda budget: self.tokenizer.encode_prompt_window(prompt, budget),
+            max_new_tokens,
         )
         truncation = {"truncated_prompt": truncated}
         yield from self._generate_tokens_core(

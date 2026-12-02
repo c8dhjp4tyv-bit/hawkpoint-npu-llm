@@ -1,5 +1,12 @@
 # Changelog
 
+- Share the context window between prompt and reply instead of reserving the
+  whole reply budget out of the prompt. `max_new_tokens` now bounds the output
+  and is capped at the positions the prompt leaves free, so a prompt is only
+  shortened when it cannot fit on its own and a request as large as the context
+  is no longer rejected. Raise the terminal chat's default output bound from 32
+  tokens, which was too small for a usable answer.
+
 - Raise the hardware context from a fixed 64 tokens to 8192. The decoder engine
   now streams the K/V cache from DDR in 128-token slices and keeps only one
   slice plus the softmax bookkeeping in tile memory; attention makes three

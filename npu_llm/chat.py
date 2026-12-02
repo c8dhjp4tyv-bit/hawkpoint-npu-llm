@@ -178,7 +178,12 @@ def main(argv: list[str] | None = None) -> int:
         help="API bearer token; reads from HAWKPOINT_API_KEY when omitted",
     )
     p.add_argument("--prompt", help="Single prompt completion; exits when complete")
-    p.add_argument("--max-new-tokens", type=int, default=32)
+    p.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=256,
+        help="upper bound on the reply; the context window may allow fewer",
+    )
     offload = p.add_mutually_exclusive_group()
     offload.add_argument("--npu-layers", type=int)
     offload.add_argument("--npu-percent", type=float)

@@ -78,6 +78,14 @@ class FakeTokenizer:
         return self.decode([token_id]).encode()
 
 
+class BudgetTokenizer(FakeTokenizer):
+    """Drops the oldest prompt tokens, like the real window shortening."""
+
+    def encode_chat_window(self, messages, budget):
+        ids = self.prompt_ids[-budget:]
+        return ids, {"dropped_messages": max(0, len(self.prompt_ids) - len(ids))}
+
+
 class SplitCharacterTokenizer(FakeTokenizer):
     """Token 7 carries the first byte of "ç" and token 8 the second."""
 
@@ -421,6 +429,54 @@ def test_generate_text_emits_tokens():
     assert text == "<3><4><5><6>"
     assert stats["generated_token_ids"] == [3, 4, 5, 6]
     assert stats["prompt_tokens"] == 2
+
+
+def test_reply_is_capped_by_the_prompt_window():
+    # Six prompt tokens in an eight-position context leave room for two.
+    decoder = build_decoder([1, 2, 3, 4, 5, 6], _ramp, context_length=8)
+    _, stats = run(decoder, max_new_tokens=6)
+    assert stats["prompt_tokens"] == 6
+    assert stats["generated_token_ids"] == [7, 8]
+    assert stats["finish_reason"] == "length"
+
+    # The same request keeps its full reply when the prompt is short.
+    _, stats = run(build_decoder([1, 2], _ramp, context_length=8), max_new_tokens=6)
+    assert stats["generated_token_ids"] == [3, 4, 5, 6, 7, 8]
+
+
+def test_reply_cap_may_equal_the_whole_context():
+    # Asking for the entire context is no longer an error: the prompt takes
+    # what it needs and the reply gets the rest.
+    _, stats = run(build_decoder([1, 2, 3], _ramp, context_length=4), max_new_tokens=4)
+    assert stats["prompt_tokens"] == 3
+    assert stats["generated_token_ids"] == [4]
+
+
+def test_prompt_filling_the_window_leaves_one_reply_position():
+    # A prompt that would fill the context is shortened by one position so a
+    # token can still be emitted.
+    decoder = build_decoder(
+        [1, 2, 3, 4, 5], _ramp, context_length=4, tokenizer=BudgetTokenizer
+    )
+    _, stats = run(decoder, max_new_tokens=4)
+    assert stats["prompt_tokens"] == 3
+    assert stats["generated_token_ids"] == [6]
+
+
+def test_generate_text_shares_the_window_between_prompt_and_reply():
+    decoder = build_decoder([1, 2, 3, 4, 5], _ramp, context_length=6)
+    chunks = list(decoder.generate_text("test prompt", max_new_tokens=5))
+    stats = chunks[-1][1]
+    assert stats["generated_token_ids"] == [6]
+
+
+def test_max_new_tokens_must_be_positive():
+    try:
+        run(build_decoder([1], _ramp), max_new_tokens=0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("max_new_tokens=0 was accepted")
 
 
 def main():
