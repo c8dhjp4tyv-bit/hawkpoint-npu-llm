@@ -71,9 +71,10 @@ ACC_SIZE = Q_HEADS * HEAD_DIM
 # The streamed window is capped by the hub tile's *program* memory, not by its
 # data memory: attention scores every cached position three times (maximum,
 # summed exponentials, weighted values) and also carries the current token's
-# own bookkeeping, which fills 16 KB of instructions at four 128-position
-# tiles. The SmolLM engine's hub is smaller and streams the full 8K.
-MAX_CONTEXT_TILES = 4
+# own bookkeeping. At -Os the kernels plus those tile loops filled 16 KB of
+# instructions after four 128-position slices; at -Oz the hub has room for the
+# full 8K window, sixty-four slices using about 15.2 KB of the 16 KB.
+MAX_CONTEXT_TILES = 64
 MAX_CONTEXT_LENGTH = KV_TILE * MAX_CONTEXT_TILES
 
 SUPPORTED = {

@@ -1,5 +1,15 @@
 # Changelog
 
+- Raise the Qwen2.5 0.5B engine's streamed window from 512 to 8192 positions.
+  The hub's attention kernels are nearly the whole 16 KB of tile program
+  memory, so the tile loops of the compiled window decide the cap: at `-Os`
+  four 128-token slices linked, at `-Oz` sixty-four do (15.2 KB). `-Oz` only
+  produces correct numbers once the FP32 helpers it stops inlining say
+  `always_inline` — compiled plainly at `-Oz` every logit was NaN. Verified on
+  the NPU: the same position streamed in 4 and in 64 slices gives
+  bit-identical logits, a 2100-position run grows through the 1 → 4 → 16 slice
+  steps, and the CPU BF16 reference gate still agrees 12/12.
+
 - Share the context window between prompt and reply instead of reserving the
   whole reply budget out of the prompt. `max_new_tokens` now bounds the output
   and is capped at the positions the prompt leaves free, so a prompt is only

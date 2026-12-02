@@ -159,8 +159,10 @@ def test_supported_architectures():
     assert not L.supports(
         dict(METADATA, context_length=L.MAX_CONTEXT_LENGTH + 1)
     )
-    assert not L.supports(dict(METADATA, context_length=8192))
+    assert L.supports(dict(METADATA, context_length=8192))
+    assert not L.supports(dict(METADATA, context_length=8193))
     assert L.MAX_CONTEXT_LENGTH == L.KV_TILE * L.MAX_CONTEXT_TILES
+    assert L.MAX_CONTEXT_LENGTH == 8192
     assert L.cache_elements(24, L.MAX_CONTEXT_LENGTH) > 0
 
 

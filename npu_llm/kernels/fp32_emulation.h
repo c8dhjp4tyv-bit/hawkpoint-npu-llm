@@ -12,9 +12,10 @@
 // result does not depend on the core's rounding-mode register.
 //
 // exp and the reciprocal are kept out of line to save program memory (16 KB
-// per core). The helpers taking two FP32 vectors by value must stay inline:
+// per core). The helpers taking an FP32 vector by value must stay inline:
 // llvm-aie 21.0.0.2026072001 returns wrong results when they are called out
-// of line.
+// of line, which at -Oz (far less inlining than -Os) turned every Qwen logit
+// into a NaN. The hint is explicit here rather than left to the optimizer.
 #pragma once
 
 #include <aie_api/aie.hpp>
@@ -32,7 +33,7 @@ static inline emu_f32 emu_widen(emu_bf16 value) {
 }
 
 // FP32 -> BF16 with round-to-nearest-even.
-static inline emu_bf16 emu_round(emu_f32 value) {
+static __attribute__((always_inline)) inline emu_bf16 emu_round(emu_f32 value) {
   const aie::vector<uint32, 16> bits = aie::vector_cast<uint32>(value);
   const aie::vector<uint32, 16> lsb =
       aie::bit_and(aie::downshift(bits, 16), aie::broadcast<uint32, 16>(1u));
@@ -56,7 +57,7 @@ static inline emu_split emu_split3(emu_f32 value) {
 }
 
 // a * b for an FP32 a and a BF16 b.
-static inline emu_f32 emu_mul_fb(emu_f32 a, emu_bf16 b) {
+static __attribute__((always_inline)) inline emu_f32 emu_mul_fb(emu_f32 a, emu_bf16 b) {
   const emu_split s = emu_split3(a);
   emu_acc total = aie::mul(s.lo, b);
   total = aie::mac(total, s.mid, b);
@@ -65,7 +66,7 @@ static inline emu_f32 emu_mul_fb(emu_f32 a, emu_bf16 b) {
 }
 
 // a * b for two FP32 values (the lo*lo, lo*mid terms are below FP32 ulp).
-static inline emu_f32 emu_mul_ff(emu_f32 a, emu_f32 b) {
+static __attribute__((always_inline)) inline emu_f32 emu_mul_ff(emu_f32 a, emu_f32 b) {
   const emu_split x = emu_split3(a);
   const emu_split y = emu_split3(b);
   emu_acc total = aie::mul(x.mid, y.mid);

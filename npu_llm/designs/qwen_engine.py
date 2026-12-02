@@ -126,14 +126,14 @@ def qwen_engine(
     )
     obj = load_hidden.object_file_name
     # The hub tile's attention kernels live in their own object, compiled with
-    # -Os: at -O2 three passes over the cache plus the current token's
-    # bookkeeping overflow the tile's 16 KB of program memory, and -Oz
-    # miscompiles the FP32 emulation into NaNs (see designs/engine.py for the
-    # SmolLM equivalent, which fits at -Os).
+    # -Oz: three passes over the cache plus the current token's bookkeeping
+    # have to share the tile's 16 KB of program memory with the tile loops
+    # that stream an 8K window, and -Os only leaves room for four slices. See
+    # kernels/qwen_engine_hub_bf16.cc for what staying small costs.
     hub_init = _KernelSource(
         "q_hub_init", source_file=str(HUB_SRC),
         arg_types=[header_ty, lut_ty, vector_ty],
-        compile_flags=["-Os"], include_dirs=include_dirs,
+        compile_flags=["-Oz"], include_dirs=include_dirs,
     )
     hub_obj = hub_init.object_file_name
     norm_params = Kernel("q_norm_params", obj, [hidden_ty, block_ty, hidden_ty])

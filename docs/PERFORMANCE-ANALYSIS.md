@@ -277,27 +277,37 @@ still small.
 chunked graphs, so it passes `context_length=64`: the chunked path remains a
 64-position implementation.
 
-### Why the Qwen engine stops at 512 positions
+### How the Qwen engine reaches 8192 positions
 
 The Qwen2.5 hub runs the same three passes, but each one covers seven query
 heads instead of three and also carries the current token's own score,
-exponential and weighted value. Those kernels plus the core's tile loops fill
-the hub's 16 KB of program memory at four 128-token slices; a fifth slice does
-not link. This is a code-size limit, not a data limit: the cache, the joined
+exponential and weighted value. Those kernels are nearly all of the hub's
+16 KB of program memory; the tile loops of the compiled window share what is
+left. This is a code-size limit, not a data limit: the cache, the joined
 vector and the broadcast vector all still fit in tile data memory.
 
-The kernels were merged to get that far (the score-and-exponential loop is one
-out-of-line function used by both the sums and the weights pass, the current
-token's sums and the inverse of its total are one kernel, the values pass
-shares the tile pass's accumulation, and the BF16 rounding is one function),
-and the hub is compiled with `-Os`. At `-O2` even a one-slice graph overflows;
-`-Oz` builds but miscompiles the FP32 emulation into NaNs, which is why the
-engine is capped by an explicit check instead of a smaller object.
+The kernels were merged to keep them small (the score-and-exponential loop is
+one out-of-line function used by both the sums and the weights pass, the
+current token's sums and the inverse of its total are one kernel, the values
+pass shares the tile pass's accumulation, and the BF16 rounding is one
+function). What decides the window is the optimization level: at `-O2` even a
+one-slice graph overflows, at `-Os` four 128-token slices link and a fifth does
+not, and `-Oz` leaves room for all sixty-four, at 15.2 KB of the 16 KB.
 
-What was measured on the Qwen engine at 512 positions: a 480-token run through
-the 1 → 4 slice step compared against a run that always streams four slices
-produced bit-identical logits at every position, and the 32-token CPU BF16
-reference gate still agrees 32/32.
+`-Oz` only builds *correctly* if the FP32 emulation stays inline. The toolchain
+returns wrong results from a helper that takes an FP32 vector by value once it
+is called out of line, and `-Oz` inlines far less than `-Os`; compiled plainly
+at `-Oz` every logit came out NaN. The BF16 rounding, the BF16/FP32 product and
+the FP32 product now carry `always_inline`, and `emu_exp` and the reciprocal
+stay out of line on purpose (they are the expensive ones to duplicate).
+
+Measured on the Qwen engine: a run at position 128 streaming 64 slices
+produces logits bit-identical to the same position streamed in 4 slices; a
+2100-token prompt grows through the 1 → 4 → 16 → 64 slice steps, prefill at
+about 115 ms per position in the 2048-position window and 163 ms near the end,
+and then decodes at 307 ms per token with the full 8192-position window (the
+64-slice dispatch streams about 393 MB of cache); the 12-token CPU BF16
+reference gate agrees 12/12 with no rejected near-ties.
 
 ## Static Decoder Projection Arithmetic
 
