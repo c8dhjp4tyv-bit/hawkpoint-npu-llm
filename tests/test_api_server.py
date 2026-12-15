@@ -1160,6 +1160,12 @@ def test_terminate_does_not_close_alive_process():
         assert not process.closed
         assert engine._retired_processes == [process]
         assert process.terminated and process.killed
+        try:
+            engine._start_locked()
+        except RuntimeError as exc:
+            assert "still running" in str(exc)
+        else:
+            raise AssertionError("startup must wait for retired worker cleanup")
         process.alive = False
         engine._terminate_locked(count_restart=False)
         assert process.closed

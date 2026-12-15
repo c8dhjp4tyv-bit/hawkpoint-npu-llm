@@ -785,6 +785,11 @@ class ProcessCompletionEngine:
             return
         if self._process is not None:
             self._terminate_locked(count_restart=True)
+        if self._retired_processes:
+            raise RuntimeError(
+                "previous inference worker is still running; "
+                "NPU contexts are not released"
+            )
         parent, child = self._context.Pipe()
         self._process = self._context.Process(
             target=_worker_loop,
@@ -1041,7 +1046,14 @@ def make_handler(engine, config=None, metrics=None):
             )
 
         def _client_disconnected(self):
-            """Return True when the peer has closed its socket."""
+            """Return True when the peer has closed its plain socket.
+
+            TLS sockets cannot be peeked safely: recv with MSG_PEEK raises on
+            SSLSocket, and reading would consume protocol data such as a
+            KeyUpdate. Closed TLS peers are detected by the failed SSE write.
+            """
+            if isinstance(self.connection, ssl.SSLSocket):
+                return False
             try:
                 readable, _, _ = select.select([self.connection], [], [], 0)
                 if not readable:
@@ -1573,7 +1585,7 @@ def make_handler(engine, config=None, metrics=None):
                 metrics.record_request("/v1/chat/completions", 200)
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
                 pass
             except Exception as exc:
                 logging.exception("streaming inference request failed")
@@ -1595,7 +1607,9 @@ def make_handler(engine, config=None, metrics=None):
                             }
                         }
                     )
-                except (BrokenPipeError, ConnectionResetError, socket.timeout):
+                except (
+                    BrokenPipeError, ConnectionResetError, ssl.SSLError, socket.timeout
+                ):
                     pass
 
         def _complete_text(
@@ -1794,7 +1808,7 @@ def make_handler(engine, config=None, metrics=None):
                 metrics.record_request("/v1/completions", 200)
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
                 pass
             except Exception as exc:
                 logging.exception("streaming text inference request failed")
@@ -1816,7 +1830,9 @@ def make_handler(engine, config=None, metrics=None):
                             }
                         }
                     )
-                except (BrokenPipeError, ConnectionResetError, socket.timeout):
+                except (
+                    BrokenPipeError, ConnectionResetError, ssl.SSLError, socket.timeout
+                ):
                     pass
 
     return Handler
