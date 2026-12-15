@@ -13,6 +13,7 @@ import logging
 import multiprocessing
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import ssl
@@ -761,6 +762,9 @@ class ProcessCompletionEngine:
         # Worker ownership must be independent of the lock held across yields.
         self._lifecycle_lock = threading.RLock()
         self._closed = False
+        # Workers that survived terminate/kill are retried on later teardown
+        # instead of raising while closing an alive process handle.
+        self._retired_processes = []
 
     def model_list(self):
         """Return OpenAI-compatible metadata for every installed model."""
@@ -802,10 +806,16 @@ class ProcessCompletionEngine:
 
     def _start_locked(self):
         """Create worker and pipe while holding lifecycle ownership."""
+        self._reap_retired_locked()
         if self._process is not None and self._process.is_alive():
             return
         if self._process is not None:
             self._terminate_locked(count_restart=True)
+        if self._retired_processes:
+            raise RuntimeError(
+                "previous inference worker is still running; "
+                "NPU contexts are not released"
+            )
         parent, child = self._context.Pipe()
         self._process = self._context.Process(
             target=_worker_loop,
@@ -823,23 +833,69 @@ class ProcessCompletionEngine:
         with self._lifecycle_lock:
             self._terminate_locked(count_restart and not self._closed)
 
+    def _retire_process_locked(self, process):
+        """Stop and reap one worker; close only after it exits.
+
+        Cleanup must never raise: the caller may already be handling an
+        inference error, and a still-running process cannot be closed.
+        """
+        try:
+            if process.is_alive():
+                try:
+                    process.terminate()
+                except (OSError, ValueError):
+                    logging.exception("failed to terminate inference worker")
+                process.join(timeout=5)
+            if process.is_alive():
+                try:
+                    process.kill()
+                except (OSError, ValueError):
+                    logging.exception("failed to kill inference worker")
+                process.join(timeout=5)
+            if process.is_alive():
+                return False
+            process.close()
+            return True
+        except (OSError, ValueError):
+            logging.exception("failed to close inference worker handle")
+            return not process.is_alive()
+
+    def _reap_retired_locked(self):
+        """Retry cleanup for workers that outlived their termination budget."""
+        still_alive = []
+        for process in self._retired_processes:
+            if process.is_alive() or not self._retire_process_locked(process):
+                if process.is_alive():
+                    still_alive.append(process)
+        self._retired_processes = still_alive
+
     def _terminate_locked(self, count_restart):
         """Dispose the worker with bounded terminate/kill waits."""
         self._ready = False
         if self._connection is not None:
-            self._connection.close()
+            try:
+                self._connection.close()
+            except (OSError, ValueError):
+                logging.exception("failed to close inference worker pipe")
             self._connection = None
         if self._process is not None:
-            if self._process.is_alive():
-                self._process.terminate()
-                self._process.join(timeout=5)
-            if self._process.is_alive():
-                self._process.kill()
-                self._process.join(timeout=5)
-            self._process.close()
+            process = self._process
             self._process = None
+            if not self._retire_process_locked(process):
+                logging.warning(
+                    "inference worker did not exit; deferring handle cleanup"
+                )
+                self._retired_processes.append(process)
+        self._reap_retired_locked()
         if count_restart:
             self.worker_restarts += 1
+
+    def _safe_terminate(self):
+        """Terminate without masking the inference error being handled."""
+        try:
+            self._terminate()
+        except Exception:
+            logging.exception("failed to clean up inference worker")
 
     def _receive(self, deadline):
         """Wait on a stable pipe reference and normalize cancellation errors."""
@@ -849,13 +905,13 @@ class ProcessCompletionEngine:
             raise RuntimeError("inference engine is closed")
         try:
             if remaining <= 0 or not connection.poll(remaining):
-                self._terminate()
+                self._safe_terminate()
                 raise InferenceTimeout("inference worker exceeded its deadline")
             return connection.recv()
         except InferenceTimeout:
             raise
         except (EOFError, OSError, ValueError) as exc:
-            self._terminate()
+            self._safe_terminate()
             raise RuntimeError("inference worker exited unexpectedly") from exc
 
     def prewarm_default(self):
@@ -908,10 +964,10 @@ class ProcessCompletionEngine:
                         self._ready = True
                         return
                     else:
-                        self._terminate()
+                        self._safe_terminate()
                         raise RuntimeError("inference worker request failed")
             except GeneratorExit:
-                self._terminate()
+                self._safe_terminate()
                 raise
         finally:
             self._lock.release()
@@ -923,7 +979,7 @@ class ProcessCompletionEngine:
             try:
                 self._connection.send(command)
             except (BrokenPipeError, EOFError, OSError, ValueError) as exc:
-                self._terminate_locked(count_restart=True)
+                self._safe_terminate()
                 raise RuntimeError("inference worker exited unexpectedly") from exc
 
     def close(self):
@@ -1025,6 +1081,23 @@ def make_handler(engine, config=None, metrics=None):
                 "Access-Control-Expose-Headers",
                 "X-Request-ID, Retry-After",
             )
+
+        def _client_disconnected(self):
+            """Return True when the peer has closed its plain socket.
+
+            TLS sockets cannot be peeked safely: recv with MSG_PEEK raises on
+            SSLSocket, and reading would consume protocol data such as a
+            KeyUpdate. Closed TLS peers are detected by the failed SSE write.
+            """
+            if isinstance(self.connection, ssl.SSLSocket):
+                return False
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                if not readable:
+                    return False
+                return self.connection.recv(1, socket.MSG_PEEK) == b""
+            except (OSError, ValueError):
+                return True
 
         def _headers(self, status=200, content_type="application/json"):
             """Start an empty or streaming response, disabling SSE proxy buffering."""
@@ -1480,7 +1553,13 @@ def make_handler(engine, config=None, metrics=None):
                     with closing(self._generation(
                         model_id, messages, max_tokens, sampling, stop, logprobs
                     )) as generation:
-                        for text, final_stats, *extra in generation:
+                        while True:
+                            if self._client_disconnected():
+                                raise ConnectionResetError("client disconnected")
+                            try:
+                                text, final_stats, *extra = next(generation)
+                            except StopIteration:
+                                break
                             if time.monotonic() > self._deadline:
                                 raise TimeoutError
                             entries = extra[0] if extra else []
@@ -1543,7 +1622,7 @@ def make_handler(engine, config=None, metrics=None):
                 metrics.record_request("/v1/chat/completions", 200)
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
                 pass
             except Exception as exc:
                 logging.exception("streaming inference request failed")
@@ -1565,7 +1644,9 @@ def make_handler(engine, config=None, metrics=None):
                             }
                         }
                     )
-                except (BrokenPipeError, ConnectionResetError, socket.timeout):
+                except (
+                    BrokenPipeError, ConnectionResetError, ssl.SSLError, socket.timeout
+                ):
                     pass
 
         def _complete_text(
@@ -1694,7 +1775,13 @@ def make_handler(engine, config=None, metrics=None):
                     with closing(self._generation(
                         model_id, prompt, max_tokens, sampling, stop, logprobs
                     )) as generation:
-                        for text, final_stats, *extra in generation:
+                        while True:
+                            if self._client_disconnected():
+                                raise ConnectionResetError("client disconnected")
+                            try:
+                                text, final_stats, *extra = next(generation)
+                            except StopIteration:
+                                break
                             if time.monotonic() > self._deadline:
                                 raise TimeoutError
                             entries = extra[0] if extra else []
@@ -1758,7 +1845,7 @@ def make_handler(engine, config=None, metrics=None):
                 metrics.record_request("/v1/completions", 200)
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
                 pass
             except Exception as exc:
                 logging.exception("streaming text inference request failed")
@@ -1780,7 +1867,9 @@ def make_handler(engine, config=None, metrics=None):
                             }
                         }
                     )
-                except (BrokenPipeError, ConnectionResetError, socket.timeout):
+                except (
+                    BrokenPipeError, ConnectionResetError, ssl.SSLError, socket.timeout
+                ):
                     pass
 
     return Handler

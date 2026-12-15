@@ -1141,6 +1141,132 @@ def test_cancelled_process_generation_recovers():
     finally:
         engine.close()
 
+
+def test_terminate_does_not_close_alive_process():
+    """Cleanup must defer an alive process handle instead of raising."""
+    class StuckProcess:
+        def __init__(self):
+            self.alive = True
+            self.closed = False
+            self.terminated = False
+            self.killed = False
+
+        def is_alive(self):
+            return self.alive
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+
+        def join(self, timeout=None):
+            return None
+
+        def close(self):
+            if self.alive:
+                raise ValueError("Cannot close a process while it is still running.")
+            self.closed = True
+
+    engine = ProcessCompletionEngine(
+        {"smollm2-135m-xdna1": FakeDecoder()}, decoder_factory=None, timeout=5
+    )
+    process = StuckProcess()
+    engine._process = process
+    try:
+        engine._terminate_locked(count_restart=True)
+        assert engine._process is None
+        assert not process.closed
+        assert engine._retired_processes == [process]
+        assert process.terminated and process.killed
+        try:
+            engine._start_locked()
+        except RuntimeError as exc:
+            assert "still running" in str(exc)
+        else:
+            raise AssertionError("startup must wait for retired worker cleanup")
+        process.alive = False
+        engine._terminate_locked(count_restart=False)
+        assert process.closed
+        assert engine._retired_processes == []
+    finally:
+        engine.close()
+
+
+class EndlessStreamDecoder:
+    """Stream until a marker file exists, so disconnects can cancel it."""
+
+    context_length = 64
+
+    def __init__(self, marker):
+        self.marker = marker
+
+    def generate_messages(self, messages, max_new_tokens):
+        if not Path(self.marker).exists():
+            yield "ok", None
+            yield "", {"prompt_tokens": 1, "generated_tokens": 1}
+            return
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            yield "tick", None
+            time.sleep(0.02)
+        yield "", {"prompt_tokens": 1, "generated_tokens": 1}
+
+
+def test_streaming_client_disconnect_cancels_generation():
+    """A closed streaming client must release the worker and the next request."""
+    with tempfile.TemporaryDirectory() as directory:
+        marker = Path(directory) / "stream"
+        marker.touch()
+        engine = ProcessCompletionEngine(
+            {"smollm2-135m-xdna1": EndlessStreamDecoder(str(marker))},
+            decoder_factory=None,
+            timeout=10,
+        )
+        server = BoundedHTTPServer(
+            ("127.0.0.1", 0),
+            make_handler(engine, ServerConfig(api_key=API_KEY, request_timeout=10)),
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+        try:
+            connection.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({**payload(), "stream": True}),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {API_KEY}",
+                },
+            )
+            response = connection.getresponse()
+            assert response.status == 200
+            for _ in range(10):
+                if b"tick" in response.readline():
+                    break
+            else:
+                raise AssertionError("stream never produced a token")
+            response.close()
+            connection.close()
+            deadline = time.monotonic() + 2
+            while engine._process is not None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert engine._process is None
+            assert not engine.ready
+            marker.unlink()
+            status, body, _ = fetch(
+                f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+                payload(),
+            )
+            assert status == 200
+            assert "ok" in body
+        finally:
+            connection.close()
+            stop_server(server, thread)
+            engine.close()
+
+
 def test_multiple_choices_generation():
     """Ensure n > 1 produces multiple indexed choices in chat and streaming."""
     decoder = FakeDecoder()
@@ -1334,6 +1460,8 @@ def main():
     test_timeout_closes_generation()
     test_body_read_timeout()
     test_cancelled_process_generation_recovers()
+    test_terminate_does_not_close_alive_process()
+    test_streaming_client_disconnect_cancels_generation()
     test_protocol_and_security()
     test_sampling_parameters_reach_the_decoder()
     test_backpressure_and_safe_errors()
