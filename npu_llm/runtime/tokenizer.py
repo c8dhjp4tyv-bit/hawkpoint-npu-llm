@@ -35,15 +35,9 @@ _BYTE_DECODER = _byte_decoder()
 class SmolLMTokenizer:
     def __init__(self, model_dir, default_system=DEFAULT_SYSTEM):
         model_dir = Path(model_dir)
-        self._tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
-        # Message content is untrusted text. Encoding it with special-token
-        # parsing disabled keeps a literal "<|im_end|>" in a message from
-        # closing the turn and forging another role; the chat scaffold below
-        # inserts the real control tokens by id instead.
-        self._content_tokenizer = Tokenizer.from_file(
+        self._tokenizer = Tokenizer.from_file(
             str(model_dir / "tokenizer.json")
-        )
-        self._content_tokenizer.encode_special_tokens = True
+        ).compile()
         config = json.loads((model_dir / "tokenizer_config.json").read_text())
         self.eos_token = config.get("eos_token", IM_END)
         self.eos_id = self._tokenizer.token_to_id(self.eos_token)
@@ -55,9 +49,7 @@ class SmolLMTokenizer:
                 "tokenizer does not define the ChatML control tokens "
                 f"{IM_START} and {IM_END}"
             )
-        self._newline_ids = self._content_tokenizer.encode(
-            "\n", add_special_tokens=False
-        ).ids
+        self._newline_ids = self._encode_text("\n")
 
     def _with_default_system(self, messages):
         if not messages or messages[0]["role"] != "system":
@@ -75,7 +67,13 @@ class SmolLMTokenizer:
         return text
 
     def _encode_text(self, text):
-        return self._content_tokenizer.encode(text, add_special_tokens=False).ids
+        # Message content is untrusted text. Encoding it with special-token
+        # parsing disabled keeps a literal "<|im_end|>" in a message from
+        # closing the turn and forging another role; the chat scaffold
+        # inserts the real control tokens by id instead.
+        return self._tokenizer.encode(
+            text, add_special_tokens=False, encode_special_tokens=True
+        ).ids
 
     def _encode_turn(self, role, content):
         # Encoding each turn separately yields the same ids as encoding the

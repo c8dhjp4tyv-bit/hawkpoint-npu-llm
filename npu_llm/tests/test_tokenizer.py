@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """Chat-template, context-window, and streaming-text tests for the tokenizer.
 
-The tests train a tiny byte-level BPE tokenizer with the ChatML control tokens
-instead of downloading a checkpoint, so they run offline in CI.
+The tests load a tiny byte-level BPE tokenizer with the ChatML control tokens
+instead of downloading a checkpoint, so they run offline in CI. The fixture was
+trained with tokenizers 0.23.3 because 1.0.0 has no training API; it also covers
+loading the tokenizer.json format that existing checkpoints ship.
 """
 
-import json
 from pathlib import Path
 import sys
-import tempfile
-
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,29 +22,7 @@ from runtime.tokenizer import (  # noqa: E402
 )
 
 
-CORPUS = [
-    "You are a helpful assistant.",
-    "Explain in simple terms why the sky looks blue during the day.",
-    "system user assistant",
-    "The quick brown fox jumps over the lazy dog.",
-] * 20
-
-
-def build_tokenizer(directory):
-    tokenizer = Tokenizer(models.BPE())
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tokenizer.decoder = decoders.ByteLevel()
-    trainer = trainers.BpeTrainer(
-        vocab_size=400,
-        special_tokens=[IM_START, IM_END],
-        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
-    )
-    tokenizer.train_from_iterator(CORPUS, trainer)
-    tokenizer.save(str(Path(directory) / "tokenizer.json"))
-    (Path(directory) / "tokenizer_config.json").write_text(
-        json.dumps({"eos_token": IM_END})
-    )
-    return SmolLMTokenizer(directory, default_system="You are a helpful assistant.")
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "tokenizer"
 
 
 def legacy_ids(tokenizer, messages):
@@ -186,7 +162,7 @@ def test_window_falls_back_to_tokens_when_no_turn_fits(tokenizer):
 
 def test_stream_detokenizer_never_splits_a_character(tokenizer):
     text = "Merhaba, bugün hava çok güzel! Şimdi 🚀 gidiyoruz"
-    ids = tokenizer._content_tokenizer.encode(text).ids
+    ids = tokenizer._encode_text(text)
     # The tiny vocabulary never saw these characters, so they are byte tokens.
     assert any("\ufffd" in tokenizer.decode([token]) for token in ids)
     stream = StreamDetokenizer(tokenizer)
@@ -198,7 +174,7 @@ def test_stream_detokenizer_never_splits_a_character(tokenizer):
 
 
 def test_stream_detokenizer_flushes_an_incomplete_character(tokenizer):
-    ids = tokenizer._content_tokenizer.encode("🚀").ids
+    ids = tokenizer._encode_text("🚀")
     stream = StreamDetokenizer(tokenizer)
     assert stream.push(ids[0]) == ""
     assert stream.flush() == "\ufffd"
@@ -233,10 +209,11 @@ def main():
         for name, value in sorted(globals().items())
         if name.startswith("test_")
     ]
-    with tempfile.TemporaryDirectory() as directory:
-        tokenizer = build_tokenizer(directory)
-        for test in tests:
-            test(tokenizer)
+    tokenizer = SmolLMTokenizer(
+        FIXTURE, default_system="You are a helpful assistant."
+    )
+    for test in tests:
+        test(tokenizer)
     print(f"PASS {len(tests)} tokenizer tests")
 
 
